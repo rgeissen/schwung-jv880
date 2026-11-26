@@ -3802,6 +3802,149 @@ static int sound_names_json(jv880_instance_t *inst, char *buf, int buf_len) {
     return pos;
 }
 
+/* ========================================================================
+ * live_mod (Pung): where the sound has each tone's TVF cutoff NOW, in the
+ * cutoff knob's own units (0..127), for the newest sounding voice of that
+ * tone. Everything here was measured on the emulated JV-880 (v1.0.0
+ * firmware, the only one this module runs) with the research harness
+ * described in CLAUDE.md, "Live modulation".
+ *
+ * The chip: each PCM slot's filter coefficient is ram2[11] (15 bits),
+ * ramped by calc_tv(2, ram2[5], ...) toward ram2[5]'s high byte << 7 (the
+ * firmware's target, T 0..255; the low byte is the ramp's speed). The
+ * firmware puts the knob, TVF envelope, LFOs, key follow, velocity and the
+ * control matrix into that target; the coefficient is what the filter
+ * uses, after the chip's own smoothing.
+ *
+ * The knob law (LM_TVF_T): the target T a cutoff value gives with nothing
+ * modulating (TVF env depth 0, LFO depths 0, key follow 0), one note per
+ * value 0..127, read off ram2[5] and ram2[11] (= T << 7 once settled).
+ * The same at notes 36, 60, 96, at velocity 30 and 100, for LPF and HPF,
+ * and at resonance 0, 100, 127 (either mode) up to the ceiling; T(k) =
+ * k + 1 up to 39, then steeper; strictly increasing. Knob 104 already
+ * meets the highest ceiling (176), so the table stops at 103.
+ *
+ * The ceiling (LM_TVF_CEIL[resonancemode][resonance]): the firmware clamps
+ * T at a maximum that grows with resonance (128 at resonance 0, 165 at 127;
+ * 176 at 127 with resonance mode 1), measured with cutoff 127. A voice at
+ * its ceiling is as open as every knob value from the ceiling's up: then
+ * the knob itself is reported when it is at or above that value (the same
+ * sound), and the ceiling's value when the modulation carried it there.
+ *
+ * Which tone a voice plays: the firmware keeps, per PCM slot, the SRAM
+ * address of the voice's tone record as a big-endian word at SRAM
+ * 0x146 + 2 * slot. In Patch mode it is the temp patch's tone record,
+ * SRAM 0x35b2 + 84 * tone (the temp patch at 0x3598: name, common, then
+ * four 84-byte tones). Proven with a distinct cutoff per tone, in random
+ * play with voice stealing and five tone-switch patterns (all four, tone 2,
+ * tones 1+3, tone 4): in 1788 sounding-slot readings every slot's target
+ * was its pointer's tone's. In Performance mode the
+ * parts' patches live elsewhere (0x2150 + 362 * part, the rhythm part at
+ * 0x2b1c) and the nvram_tone_* keys edit the patch-mode temp patch, which
+ * is not what sounds: nothing is reported there. The record's own bytes
+ * give the tone's knob (52), resonance (53: bit 7 the mode) and filter
+ * mode (55, bits 3-4; 0 = off: the cutoff does nothing, not reported).
+ * ======================================================================== */
+#define LM_SRAM_VOICE_TONE  0x0146  /* per slot: SRAM address of its tone record (big-endian) */
+#define LM_SRAM_PATCH_TONE  0x35b2  /* Patch mode: the temp patch's tone 1 record */
+#define LM_TONE_SIZE        84
+
+static const uint8_t LM_TVF_T[104] = {
+      1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,  16,
+     17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,  32,
+     33,  34,  35,  36,  37,  38,  39,  40,  42,  43,  44,  45,  47,  48,  49,  51,
+     52,  54,  55,  57,  58,  60,  62,  63,  65,  67,  68,  70,  72,  74,  76,  77,
+     79,  81,  83,  85,  87,  89,  91,  93,  96,  98, 100, 102, 104, 107, 109, 111,
+    114, 116, 118, 121, 123, 126, 128, 131, 133, 136, 139, 141, 144, 147, 149, 152,
+    155, 158, 161, 163, 166, 169, 172, 175
+};
+static const uint8_t LM_TVF_CEIL[2][128] = {
+    { 128, 128, 128, 129, 129, 130, 130, 131, 131, 132, 132, 132, 133, 133, 134, 134,
+      135, 135, 135, 136, 136, 137, 137, 137, 138, 138, 139, 139, 139, 140, 140, 140,
+      141, 141, 142, 142, 142, 143, 143, 143, 144, 144, 144, 145, 145, 145, 146, 146,
+      146, 147, 147, 147, 148, 148, 148, 149, 149, 149, 150, 150, 150, 150, 151, 151,
+      151, 152, 152, 152, 152, 153, 153, 153, 154, 154, 154, 154, 155, 155, 155, 155,
+      156, 156, 156, 156, 157, 157, 157, 157, 158, 158, 158, 158, 158, 159, 159, 159,
+      159, 160, 160, 160, 160, 160, 161, 161, 161, 161, 161, 162, 162, 162, 162, 162,
+      162, 163, 163, 163, 163, 163, 164, 164, 164, 164, 164, 164, 165, 165, 165, 165 },
+    { 128, 128, 129, 130, 131, 132, 133, 134, 135, 135, 136, 137, 138, 139, 139, 140,
+      141, 142, 142, 143, 144, 144, 145, 146, 146, 147, 148, 148, 149, 150, 150, 151,
+      151, 152, 152, 153, 154, 154, 155, 155, 156, 156, 157, 157, 158, 158, 158, 159,
+      159, 160, 160, 161, 161, 161, 162, 162, 162, 163, 163, 164, 164, 164, 165, 165,
+      165, 166, 166, 166, 166, 167, 167, 167, 168, 168, 168, 168, 169, 169, 169, 169,
+      170, 170, 170, 170, 170, 171, 171, 171, 171, 171, 172, 172, 172, 172, 172, 173,
+      173, 173, 173, 173, 173, 173, 174, 174, 174, 174, 174, 174, 174, 175, 175, 175,
+      175, 175, 175, 175, 175, 176, 176, 176, 176, 176, 176, 176, 176, 176, 176, 176 }
+};
+
+/* The cutoff value (0..127, fractional) whose target is t (the coefficient
+ * / 128): LM_TVF_T inverted, linear between its points, clamped. */
+static float lm_tvf_knob(float t) {
+    if (t <= LM_TVF_T[0]) return 0.0f;
+    for (int k = 1; k < 104; k++)
+        if (t <= LM_TVF_T[k])
+            return (float)(k - 1) + (t - LM_TVF_T[k - 1]) / (float)(LM_TVF_T[k] - LM_TVF_T[k - 1]);
+    return 103.0f + (t - LM_TVF_T[103]) / 3.0f; /* past the table: no ceiling gets there */
+}
+
+/* get_param("live_mod"): {"nvram_tone_<t>_cutofffrequency": v, ...} for
+ * every tone with a sounding voice (its newest: pcm.lm_kon_seq), and
+ * "macro_cutoff" for the macro's anchor tone (Absolute mode); {} while
+ * nothing sounds. Reads the chip and SRAM racily, as live_voices does: no
+ * locks, no allocation. */
+static int jv_live_mod(jv880_instance_t *inst, char *buf, int buf_len) {
+    if (!inst->mcu || !inst->loading_complete || inst->performance_mode)
+        return snprintf(buf, buf_len, "{}");
+    const pcm_t &pc = inst->mcu->pcm.pcm;
+    const uint8_t *sram = inst->mcu->sram;
+    int slots = (pc.config_reg_3d & 31) + 1;
+    int best[4] = {-1, -1, -1, -1};
+    uint32_t seq[4] = {0, 0, 0, 0};
+    for (int sl = 0; sl < slots; sl++) {
+        const uint16_t *r = pc.ram2[sl];
+        /* sounding: both TVA stages above zero. A voice whose envelope has
+         * ended keeps its key and its static level (ram2[9]) with the
+         * envelope (ram2[10]) at 0 until the firmware reuses the slot. */
+        if (!(r[9] & 0x7fff) || !(r[10] & 0x7fff)) continue;
+        int a = (sram[LM_SRAM_VOICE_TONE + 2 * sl] << 8) | sram[LM_SRAM_VOICE_TONE + 2 * sl + 1];
+        int off = a - LM_SRAM_PATCH_TONE;
+        if (off < 0 || off >= 4 * LM_TONE_SIZE || off % LM_TONE_SIZE) continue;
+        int t = off / LM_TONE_SIZE;
+        uint32_t q = pc.lm_kon_seq[sl];
+        if (best[t] < 0 || q > seq[t]) { best[t] = sl; seq[t] = q; }
+    }
+    float val[4];
+    int o = snprintf(buf, buf_len, "{"), n = 0;
+    for (int t = 0; t < 4; t++) {
+        val[t] = -1.0f;
+        if (best[t] < 0) continue;
+        const uint8_t *rec = &sram[LM_SRAM_PATCH_TONE + t * LM_TONE_SIZE];
+        if (((rec[55] >> 3) & 3) == 0) continue;               /* filter off */
+        int knob = rec[52] & 127;
+        int ceil = LM_TVF_CEIL[rec[53] >> 7][rec[53] & 127];
+        int c = pc.ram2[best[t]][11] & 0x7fff;                 /* the coefficient the filter uses */
+        float v;
+        if (c >= (ceil << 7)) {                                 /* at the ceiling */
+            float kc = lm_tvf_knob((float)ceil);
+            v = knob > kc ? (float)knob : kc;
+        } else {
+            v = lm_tvf_knob(c / 128.0f);
+        }
+        if (v > 127.0f) v = 127.0f;
+        val[t] = v;
+        o += snprintf(buf + (o < buf_len ? o : buf_len), o < buf_len ? buf_len - o : 0,
+                      "%s\"nvram_tone_%d_cutofffrequency\":%.2f", n++ ? "," : "", t, v);
+    }
+    if (inst->macro_mode == MACRO_ABSOLUTE_ANCHORED) {
+        int an = v2_macro_anchor_tone(inst);
+        if (val[an] >= 0.0f)
+            o += snprintf(buf + (o < buf_len ? o : buf_len), o < buf_len ? buf_len - o : 0,
+                          "%s\"macro_cutoff\":%.2f", n++ ? "," : "", val[an]);
+    }
+    o += snprintf(buf + (o < buf_len ? o : buf_len), o < buf_len ? buf_len - o : 0, "}");
+    return o;
+}
+
 static int v2_get_param(void *instance, const char *key, char *buf, int buf_len) {
     jv880_instance_t *inst = (jv880_instance_t*)instance;
     if (!inst) return -1;
@@ -4091,6 +4234,10 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         *o = 0;
         return (int)(o - buf);
     }
+    /* "live_mod" (Pung): each tone's TVF cutoff where the sound has it now,
+     * in the knob's units 0..127 (jv_live_mod above: how it is read and
+     * what is measured), and macro_cutoff for the macro's tone. */
+    if (strcmp(key, "live_mod") == 0) return jv_live_mod(inst, buf, buf_len);
     if (strcmp(key, "preset_names") == 0) {
         if (!inst->loading_complete) return -1;
         return sound_names_json(inst, buf, buf_len);

@@ -62,6 +62,14 @@ struct pcm_t {
   int accum_l;
   int accum_r;
   int rcsum[2];
+
+  // live_mod (Pung): when each slot last keyed on, so the plugin can tell
+  // the newest sounding voice. lm_kon_seq[slot] takes ++lm_kon_count while
+  // the slot keys on (kon: its voice_mask bit is set and its key bit not
+  // yet); a later note-on is always a larger number. Written only here,
+  // read racily by get_param("live_mod"); nothing in the chip reads it.
+  uint32_t lm_kon_seq[32];
+  uint32_t lm_kon_count;
 };
 
 struct MCU;

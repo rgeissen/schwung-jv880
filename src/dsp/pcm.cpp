@@ -960,6 +960,8 @@ void Pcm::PCM_Update(uint64_t cycles)
 
             int active = okey && key;
             int kon = key && !okey;
+            if (kon) // live_mod: this slot's note-on order (pcm.h); no effect on the sound
+                pcm.lm_kon_seq[slot] = ++pcm.lm_kon_count;
 
             // This slot's contribution to the L/R/reverb/chorus mix. The
             // reverb/chorus injection + accumulation tail below runs for every
